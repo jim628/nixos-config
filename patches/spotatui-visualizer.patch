@@ -1,0 +1,206 @@
+diff --color -ruN a/src/core/app/audio_analysis.rs b/src/core/app/audio_analysis.rs
+--- a/src/core/app/audio_analysis.rs	2026-12-10 23:42:55.206419044 +0200
++++ b/src/core/app/audio_analysis.rs	2026-12-10 23:42:55.212104472 +0200
+@@ -191,7 +191,31 @@
+ 
+   /// Whether the analysis screen shows the Spotify pitch view instead of a capture style.
+   pub fn pitch_view_shows(&self) -> bool {
+-    self.pitch_view_available() && self.runtime_state.pitch_view_chosen
++    (self.pitch_view_available() && self.runtime_state.pitch_view_chosen)
++      || (self.spotify_track_playing
++        && !matches!(self.audio_analysis, AnalysisState::Unavailable(_))
++        && self.plugin_visualizer_shows())
++  }
++
++  /// Whether the plugin screen on show holds a visualizer widget.
++  pub fn plugin_visualizer_shows(&self) -> bool {
++    use crate::core::plugin_api::{PluginWidget, PluginWidgetKind};
++    fn holds(widgets: &[PluginWidget]) -> bool {
++      widgets.iter().any(|widget| match &widget.kind {
++        PluginWidgetKind::Visualizer => true,
++        PluginWidgetKind::Row { children } | PluginWidgetKind::Column { children } => {
++          holds(children)
++        }
++        _ => false,
++      })
++    }
++    match &self.get_current_route().id {
++      RouteId::PluginScreen(name) => self
++        .plugin_screens
++        .get(name)
++        .is_some_and(|content| holds(&content.widgets)),
++      _ => false,
++    }
+   }
+ 
+   /// Remember whether `V` last picked the pitch view, so the next launch opens the same visualizer.
+diff --color -ruN a/src/core/plugin_api.rs b/src/core/plugin_api.rs
+--- a/src/core/plugin_api.rs	2026-12-10 23:42:55.217419236 +0200
++++ b/src/core/plugin_api.rs	2026-12-10 23:42:55.221152001 +0200
+@@ -401,6 +401,9 @@
+   CoverArt {
+     fit: PluginCoverArtFit,
+   },
++  /// Local patch: the note bars of the playing Spotify track, or the live
++  /// spectrum for any other source.
++  Visualizer,
+   Row {
+     children: Vec<PluginWidget>,
+   },
+diff --color -ruN a/src/infra/scripting/api.rs b/src/infra/scripting/api.rs
+--- a/src/infra/scripting/api.rs	2026-12-10 23:42:55.227419411 +0200
++++ b/src/infra/scripting/api.rs	2026-12-10 23:42:55.230764333 +0200
+@@ -1125,6 +1125,7 @@
+         *cover_art_seen = true;
+         parse_cover_art_widget(&item)?
+       }
++      "visualizer" => plugin_api::PluginWidgetKind::Visualizer,
+       "row" | "column" => {
+         let children: Option<mlua::Table> = item.get("children")?;
+         let children = children.ok_or_else(|| {
+diff --color -ruN a/src/tui/runner.rs b/src/tui/runner.rs
+--- a/src/tui/runner.rs	2026-12-10 23:42:55.236419568 +0200
++++ b/src/tui/runner.rs	2026-12-10 23:42:55.239944739 +0200
+@@ -146,7 +146,7 @@
+     || app.view.lyrics_view.manual_index.is_some();
+   (current_route.id == RouteId::Home && app.user_config.behavior.banner_gradient)
+     || current_route.active_block == ActiveBlock::Analysis
+-    || (app.visualizer_moves() && pane_shows(Pane::Visualizer))
++    || (app.visualizer_moves() && (pane_shows(Pane::Visualizer) || app.plugin_visualizer_shows()))
+     || ((current_route.id == RouteId::LyricsView
+       || (lyrics_pane_moves && pane_shows(Pane::Lyrics)))
+       && app.lyrics_status() == crate::core::app::LyricsStatus::Found)
+@@ -442,6 +442,12 @@
+         let viz_bars = ui::audio_analysis::visualizer_inner_width(&app).map(|width| {
+           ui::audio_analysis::visualizer_bar_count(app.user_config.behavior.visualizer_style, width)
+         });
++        #[cfg(any(feature = "audio-viz", feature = "audio-viz-cpal"))]
++        let viz_bars = viz_bars.or_else(|| {
++          app
++            .plugin_visualizer_shows()
++            .then_some(ui::audio_analysis::PLUGIN_SPECTRUM_BARS)
++        });
+         driver.tick(
+           &mut app,
+           elapsed,
+diff --color -ruN a/src/tui/ui/audio_analysis.rs b/src/tui/ui/audio_analysis.rs
+--- a/src/tui/ui/audio_analysis.rs	2026-12-10 23:42:55.245419725 +0200
++++ b/src/tui/ui/audio_analysis.rs	2026-12-10 23:42:55.248951821 +0200
+@@ -316,6 +316,41 @@
+   );
+ }
+ 
++/// Spectrum bands captured for a plugin screen's visualizer.
++#[allow(dead_code)]
++pub const PLUGIN_SPECTRUM_BARS: usize = 20;
++
++/// The bars of a plugin screen's visualizer widget: the 12 notes of the playing
++/// Spotify track with their names, else the live spectrum.
++pub fn draw_notes(f: &mut Frame<'_>, app: &App, area: Rect) {
++  if area.width < 12 || area.height < 2 {
++    return;
++  }
++  let theme = &app.user_config.theme;
++  let color = theme.analysis_bar.into();
++  let count = visualizer_bar_count(VisualizerStyle::Cava, area.width);
++  let resize = |bands: &[f32]| -> Vec<f32> {
++    interpolate_bands(bands, count)
++      .into_iter()
++      .map(|value| value as f32)
++      .collect()
++  };
++  if let (false, Some(spectrum)) = (app.pitch_view_shows(), app.spectrum_data.as_ref()) {
++    render_cava(f, &resize(&spectrum.bands), area, color);
++    return;
++  }
++  let [bars_area, labels_area] = area.layout(&Layout::vertical([
++    Constraint::Min(1),
++    Constraint::Length(1),
++  ]));
++  render_cava(f, &resize(&app.pitch_levels()), bars_area, color);
++  f.render_widget(
++    Paragraph::new(pitch_labels(labels_area.width, count))
++      .style(Style::default().fg(theme.text.into())),
++    labels_area,
++  );
++}
++
+ /// The note names under the pitch bars, each under the bar that carries its pitch class.
+ fn localized_key_label(app: &App, key: Option<u8>, minor: Option<bool>) -> String {
+   let Some(name) = key.and_then(|key| PITCH_NAMES.get(usize::from(key))) else {
+@@ -682,6 +717,64 @@
+   }
+ 
+   #[test]
++  fn a_plugin_screen_visualizer_shows_the_notes_of_a_spotify_track() {
++    use crate::core::app::{AnalysisFetch, AnalysisSegment, RouteId, TrackAnalysis};
++    use crate::core::plugin_api::{PluginScreenContent, PluginWidget, PluginWidgetKind};
++    let mut app = App::default();
++    app.runtime_state.pitch_view_chosen = false;
++    app.plugin_screens.insert(
++      "welcome".to_string(),
++      PluginScreenContent {
++        title: String::new(),
++        widgets: vec![PluginWidget::new(PluginWidgetKind::Row {
++          children: vec![PluginWidget::new(PluginWidgetKind::Visualizer)],
++        })],
++      },
++    );
++    app.sync_audio_analysis(Some("track1"));
++    assert!(!app.pitch_view_shows(), "only on the plugin screen");
++
++    app.push_navigation_stack(
++      RouteId::PluginScreen("welcome".to_string()),
++      ActiveBlock::PluginScreen,
++    );
++    app.sync_audio_analysis(Some("track1"));
++    assert!(app.pitch_view_shows());
++    let mut pitches = [0.1; 12];
++    pitches[0] = 1.0;
++    pitches[4] = 0.8;
++    pitches[7] = 0.9;
++    app.set_audio_analysis(
++      "track1",
++      AnalysisFetch::Found(TrackAnalysis {
++        sections: Vec::new(),
++        segments: vec![AnalysisSegment {
++          start_ms: 0,
++          loudness_start: 0.0,
++          loudness_max: 0.0,
++          loudness_max_ms: 0,
++          pitches,
++        }],
++      }),
++    );
++    app.note_analysis_clock(true, Instant::now());
++    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(57, 9)).unwrap();
++    terminal
++      .draw(|f| draw_notes(f, &app, f.area()))
++      .unwrap();
++    println!("{}", terminal.backend());
++    let text = format!("{}", terminal.backend());
++    for name in ["C#", "F#", "A#"] {
++      assert!(text.contains(name));
++    }
++
++    app.set_audio_analysis("track1", AnalysisFetch::Missing);
++    app.want_audio_analysis(Some("track2"));
++    app.set_audio_analysis("track2", AnalysisFetch::Missing);
++    assert!(!app.pitch_view_shows(), "no analysis falls back to the spectrum");
++  }
++
++  #[test]
+   fn pitch_labels_run_from_c_under_the_first_bar_to_b_under_the_last() {
+     let line = pitch_labels(120, visualizer_bar_count(VisualizerStyle::Cava, 120));
+ 
+diff --color -ruN a/src/tui/ui/plugin_screen.rs b/src/tui/ui/plugin_screen.rs
+--- a/src/tui/ui/plugin_screen.rs	2026-12-10 23:42:55.254419883 +0200
++++ b/src/tui/ui/plugin_screen.rs	2026-12-10 23:42:55.257386849 +0200
+@@ -168,6 +168,7 @@
+         f.render_widget(gauge, chunk);
+       }
+       PluginWidgetKind::CoverArt { fit } => draw_cover_art(f, app, chunk, *fit),
++      PluginWidgetKind::Visualizer => super::audio_analysis::draw_notes(f, app, chunk),
+       // Containers are flattened away by `layout_tree`.
+       PluginWidgetKind::Row { .. } | PluginWidgetKind::Column { .. } => {}
+     }
