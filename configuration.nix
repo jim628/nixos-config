@@ -9,6 +9,7 @@
     [ # Include the results of the hardware scan.
       ./hardware-configuration.nix
       ./fedora.nix
+      ./kernel-dev.nix
     ];
 
   # Use the systemd-boot EFI boot loader.
@@ -75,6 +76,7 @@
     isNormalUser = true;
     extraGroups = [ "wheel" ]; # Enable ‘sudo’ for the user.
     packages = with pkgs; [
+      gimp
     ];
   };
 
@@ -123,6 +125,7 @@
     MOZ_ENABLE_WAYLAND = "1";
     NIXOS_OZONE_WL = "1";
     HYPRLAND_NO_RT = "1";
+    LANGUAGE = "en_GB";
   };
 
 
@@ -150,7 +153,34 @@
       patches = (old.patches or [ ]) ++ [ ./patches/spotatui-visualizer.patch ];
     }))
     rquickshare
-    (callPackage ./pianolizer.nix { })
+    lsd
+    hunspell
+        hunspellDicts.en_GB-large
+        hunspellDicts.en_US
+        hunspellDicts.el_GR
+
+# Libraries & Headers
+  elfutils
+  openssl
+  zlib
+  ncurses
+  pahole
+
+  # Parsers & Scripting
+  bison
+  flex
+  bc
+  perl
+  python3
+
+  # Packaging & Compression
+  kmod
+  cpio
+  xz
+  zstd
+  lz4
+  bzip2
+  gzip
   ];
 
   # Some programs need SUID wrappers, can be configured further or are
